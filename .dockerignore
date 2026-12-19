@@ -1,0 +1,16 @@
+.git
+.github
+deploy
+dist
+coverage.out
+README*.md
+LICENSE
+Makefile
+targets*.json
+*_test.go
+*.exe
+pon-exporter-*
+id_ed25519*
+known_hosts
+*.pem
+*.key

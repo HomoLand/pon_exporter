@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pon-exporter
+spec:
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  selector:
+    matchLabels:
+      app: pon-exporter
+  template:
+    metadata:
+      labels:
+        app: pon-exporter
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pon-exporter
+          image: ghcr.io/homoland/pon_exporter:v1.0.0
+          envFrom:
+            - secretRef:
+                name: pon-exporter-env
+                optional: true
+          ports:
+            - name: metrics
+              containerPort: 9810
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: cfg
+              mountPath: /etc/pon-exporter
+              readOnly: true
+            - name: ssh-key
+              mountPath: /run/secrets/ssh
+              readOnly: true
+            - name: known-hosts
+              mountPath: /etc/ssh
+              readOnly: true
+      volumes:
+        - name: cfg
+          configMap:
+            name: pon-exporter-config
+        - name: ssh-key
+          secret:
+            secretName: pon-exporter-ssh-key
+            defaultMode: 0440
+            optional: true
+        - name: known-hosts
+          configMap:
+            name: pon-exporter-known-hosts
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pon-exporter
+  labels:
+    app: pon-exporter
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9810"
+spec:
+  selector:
+    app: pon-exporter
+  ports:
+    - name: metrics
+      port: 9810
+      targetPort: metrics

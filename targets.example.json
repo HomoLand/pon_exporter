@@ -1,0 +1,64 @@
+{
+  "listen_addr": ":9810",
+  "scrape_interval_sec": 60,
+  "targets": [
+    {
+      "name": "ont-8311",
+      "address": "192.168.1.10:22",
+      "driver": "pon_8311",
+      "metrics_url": "https://192.168.1.10/cgi-bin/luci/8311/metrics",
+      "tls_insecure_skip_verify": true,
+      "ssh_user": "root",
+      "ssh_key_path": "/run/secrets/ssh/id_ed25519",
+      "known_hosts_path": "/etc/ssh/known_hosts",
+      "commands": [
+        "pon gpon_status_get",
+        "pon gtc_counters_get",
+        "pon fec_counters_get",
+        "pon gpon_cfg_get",
+        "cat /etc/8311_version",
+        "cat /sys/class/net/eth0_0/speed",
+        "cat /proc/net/dev",
+        "cat /proc/uptime",
+        "cat /proc/meminfo"
+      ],
+      "timeout_sec": 15
+    },
+    {
+      "name": "ont-huawei",
+      "address": "192.168.1.11:23",
+      "driver": "huawei_telnet",
+      "user_env": "HUAWEI_USER",
+      "pass_env": "HUAWEI_PASS",
+      "commands": [
+        "display optic",
+        "display onu info",
+        "display deviceInfo",
+        "display version",
+        "display sn",
+        "display access mode",
+        "display sysinfo",
+        "display pon statistics"
+      ],
+      "timeout_sec": 15
+    },
+    {
+      "name": "ont-zte",
+      "address": "192.168.1.12:23",
+      "driver": "zte_telnet",
+      "user_env": "ZTE_USER",
+      "pass_env": "ZTE_PASS",
+      "commands": [
+        "sendcmd 1 optical_mgr getqoepara",
+        "sendcmd 1 optical_mgr getopticalinfo",
+        "gpontest -gstate",
+        "gpontest -gfeccounters",
+        "gpontest -gponstat",
+        "sendcmd 1 DB p DevInfo",
+        "cat /proc/uptime",
+        "cat /proc/meminfo"
+      ],
+      "timeout_sec": 15
+    }
+  ]
+}
