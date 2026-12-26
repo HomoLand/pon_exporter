@@ -59,6 +59,45 @@
         "cat /proc/meminfo"
       ],
       "timeout_sec": 15
+    },
+    {
+      "name": "ont-ma5671a",
+      "address": "192.168.1.10:22",
+      "driver": "lantiq_ssh",
+      "ssh_user": "root",
+      "pass_env": "MA5671A_PASS",
+      "known_hosts_path": "/etc/ssh/known_hosts",
+      "commands": [
+        "omci_pipe.sh meg 263 32769",
+        "omci_pipe.sh meg 256 0",
+        "omci_pipe.sh meg 257 0",
+        "optic mmltg",
+        "optic mmdtg",
+        "optic mmdevg",
+        "optic calabcg",
+        "optic goi_status_get",
+        "onu ploamsg",
+        "onu gtc_status_get",
+        "onu lan_port_status_get 0",
+        "onu gtctcg",
+        "onu lantcg 0",
+        "cat /etc/openwrt_release",
+        "cat /proc/uptime",
+        "cat /proc/meminfo"
+      ],
+      "timeout_sec": 20
+    },
+    {
+      "name": "ont-e8c",
+      "driver": "e8c_http",
+      "base_url": "http://192.168.1.1",
+      "login_path": "/cu.html",
+      "login_type": "adm",
+      "pass_env": "PT9500_PASS",
+      "gpon_info_path": "/ctgponinterfaceinfo.html",
+      "device_info_path": "/ctinfo.html",
+      "logout_path": "/logout.html",
+      "timeout_sec": 15
     }
   ]
 }

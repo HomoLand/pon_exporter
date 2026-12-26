@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1198,4 +1202,347 @@ func TestConcurrentPollAndServeMetrics(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+var lantiqRealOutputs = []cmdOutput{
+	{
+		Cmd: "omci_pipe.sh meg 263 32769",
+		Output: `Class ID    = 263 (ANI-G)
+Instance ID = 32769
+-------------------------------------------------------------------------------
+ 9 Optical signal level          2b SINT R---O------
+   0xd980 (-9856)
+-------------------------------------------------------------------------------
+12 ONT response time             2b UINT R---O------
+   0x88b0 (34992)
+-------------------------------------------------------------------------------
+13 Transmit optical level        2b SINT R---O------
+   0x0380 (896)
+errorcode=0`,
+	},
+	{
+		Cmd: "omci_pipe.sh meg 256 0",
+		Output: `Class ID    = 256 (ONU-G)
+Instance ID = 0
+-------------------------------------------------------------------------------
+ 0 Vendor id                     4b STR  R--A---P---
+   0x53 0x50 0x47 0x41
+   SPGA
+-------------------------------------------------------------------------------
+ 1 Version                      14b STR  R--A---P---
+   0x43 0x43 0x34 0x2e 0x41 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+   CC4.A
+-------------------------------------------------------------------------------
+ 2 Serial number                 8b STR  R--A---P---
+   0x46 0x48 0x54 0x54 0x01 0x02 0x03 0x04
+   FHTT...
+errorcode=0`,
+	},
+	{
+		Cmd: "omci_pipe.sh meg 257 0",
+		Output: `Class ID    = 257 (ONU2-G)
+Instance ID = 0
+-------------------------------------------------------------------------------
+ 0 Equipment id                 20b STR  R------P---
+   0x53 0x50 0x47 0x4d 0x41 0x43 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+   SPGMAC
+-------------------------------------------------------------------------------
+ 9 SysUpTime                     4b UINT R---O------
+   0x0b9dabaf (194882479)
+errorcode=0`,
+	},
+	{Cmd: "optic mmltg", Output: "errorcode=0 temperature=300"},
+	{Cmd: "optic mmdtg", Output: "errorcode=0 temperature=314"},
+	{Cmd: "optic mmdevg", Output: "errorcode=0 voltage_fine_val=54364"},
+	{Cmd: "optic calabcg", Output: "errorcode=0 bias_current=1443"},
+	{Cmd: "optic goi_status_get", Output: "errorcode=0 goi_ready=1 mode=2 rx_enable=1 tx_enable=1 loss_of_signal=0"},
+	{Cmd: "onu ploamsg", Output: "errorcode=0 curr_state=5 previous_state=4 elapsed_msec=4294738688"},
+	{Cmd: "onu gtc_status_get", Output: "errorcode=0 ds_fec_enable=0 us_fec_enable=0 ds_ploam_waiting=0 ds_ploam_overflow=0 ds_state=3 ds_sf_state=3 ds_physical_equipment_error=0 onu_id=2 gtc_ds_delay=28 onu_response_time=34992 start_offset_enable=0"},
+	{Cmd: "onu lan_port_status_get 0", Output: "errorcode=0 pport=0 mode=15 enable=1 link_status=5 phy_duplex=1"},
+	{Cmd: "onu gtctcg", Output: "errorcode=0 bip=0 hec_error_corr=129 hec_error_uncorr=0 bwmap_error_corr=0 bwmap_error_uncorr=0 fec_error_corr=0 fec_words_corr=0 fec_words_uncorr=0 fec_words_total=0 fec_seconds=0 tx_gem_frames_total=144883765 tx_gem_bytes_total=794053361 tx_gem_idle_frames_total=2619782032 rx_gem_frames_total=981140489 rx_gem_bytes_total=0 rx_gem_frames_dropped=0 omci_drop=0 drop=0 rx_oversized_frames=0 allocations_total=3980438928 allocations_lost=0"},
+	{Cmd: "onu lantcg 0", Output: "errorcode=0 lport=0 rx_frames=147221064 rx_bytes=43365385367 tx_frames=125508318 tx_bytes=41991213938 rx_fcs_err=3"},
+	{Cmd: "cat /etc/openwrt_release", Output: "DISTRIB_ID=\"OpenWrt\"\nDISTRIB_DESCRIPTION=\"OpenWrt SFP 7.5.3\""},
+	{Cmd: "cat /proc/uptime", Output: "1948684.54 1037002.04"},
+	{Cmd: "cat /proc/meminfo", Output: "MemTotal:          60388 kB\nMemFree:           34596 kB\nBuffers:            2536 kB\nCached:             9696 kB\nSReclaimable:       1080 kB\n"},
+}
+
+const e8cRealGponHTML = `<html><head><script>
+var obj1Items = 'Up/47/3/9/2.32/-21.94/|status/transceiverTemperature/supplyVottage/biasCurrent/TxPower/RxPower/|';
+var obj2Items = '188383448/242427417/74833243451/205662936481/0/0/|packetsSent/packetsReceived/bytesSent/byteReceived/dropPackets/FECError/|';
+var fecUpMode = 'Disable';
+var fecDownMode = 'Disable';
+var ponStatus = 'O5 OPERATION';
+</script></head><body>ok</body></html>`
+
+const e8cRealInfoHTML = `<html><head><script>
+var obj1Items = 'Youhua/A857BA/PT9500-H10/GPON4+1/01TESTDUMMY00000001/V41.08.1/V6.01.95041U01/0/0/2026-04-16 12:37:12/|Manufacturer/ManufacturerOUI/ModelName/ProductClass/SerialNumber/HardwareVersion/SoftwareVersion/AdditionalHardwareVersion/AdditionalSoftwareVersion/CompileTime/|';
+</script></head><body>ok</body></html>`
+
+func TestParseLantiqOutput(t *testing.T) {
+	s := parseLantiqOutput(lantiqRealOutputs)
+	if !s.HasRx || s.RxPower != -19.71 {
+		t.Fatalf("RxPower got %v (has=%v), want -19.71", s.RxPower, s.HasRx)
+	}
+	if !s.HasTx || s.TxPower != 1.79 {
+		t.Fatalf("TxPower got %v (has=%v), want 1.79", s.TxPower, s.HasTx)
+	}
+	if !s.HasTemp || s.Temperature != 26.85 {
+		t.Fatalf("Temperature got %v (has=%v), want 26.85", s.Temperature, s.HasTemp)
+	}
+	if !s.HasCPU1Temp || s.CPU1TempC != 40.85 {
+		t.Fatalf("CPU1TempC got %v (has=%v), want 40.85", s.CPU1TempC, s.HasCPU1Temp)
+	}
+	if !s.HasVolt || s.Voltage != 3.318 {
+		t.Fatalf("Voltage got %v (has=%v), want 3.318", s.Voltage, s.HasVolt)
+	}
+	if !s.HasBias || s.Bias != 5.64 {
+		t.Fatalf("Bias got %v (has=%v), want 5.64", s.Bias, s.HasBias)
+	}
+	if !s.HasLink || s.LinkUp != 1 {
+		t.Fatalf("LinkUp got %v (has=%v), want 1", s.LinkUp, s.HasLink)
+	}
+	if !s.HasPloam || s.PloamState != 5 {
+		t.Fatalf("PloamState got %d (has=%v), want 5", s.PloamState, s.HasPloam)
+	}
+	if !s.HasOnuID || s.OnuID != 2 || !s.HasEqDelay || s.EqDelay != 28 || !s.HasOnuRespTime || s.OnuRespTime != 34992 {
+		t.Fatalf("unexpected gtc status: %+v", s)
+	}
+	if !s.HasEthSpeed || s.EthLinkSpeedMbps != 2500 {
+		t.Fatalf("EthLinkSpeedMbps got %v (has=%v), want 2500", s.EthLinkSpeedMbps, s.HasEthSpeed)
+	}
+	if !s.HasHecCorr || s.HecCorrected != 129 || !s.HasRxBytes || s.RxBytes != 43365385367 || !s.HasTxBytes || s.TxBytes != 41991213938 || !s.HasFcsErrors || s.FcsErrors != 3 {
+		t.Fatalf("unexpected counters: %+v", s)
+	}
+	if s.Vendor != "SPGA" || s.Model != "SPGMAC" || s.HWVer != "CC4.A" || s.SWVer != "OpenWrt SFP 7.5.3" || s.SN != "FHTT01020304" || s.AccessMode != "gpon" {
+		t.Fatalf("unexpected identity: vendor=%q model=%q hw=%q sw=%q sn=%q mode=%q", s.Vendor, s.Model, s.HWVer, s.SWVer, s.SN, s.AccessMode)
+	}
+	if !s.HasUptime || s.UptimeSec != 1948684.54 || !s.HasMem || s.MemPercent <= 0 {
+		t.Fatalf("unexpected uptime/mem: up=%v (%v) mem=%v (%v)", s.UptimeSec, s.HasUptime, s.MemPercent, s.HasMem)
+	}
+}
+
+func TestParseE8COutput(t *testing.T) {
+	s := parseE8COutput(e8cRealGponHTML, e8cRealInfoHTML)
+	if !s.HasLink || s.LinkUp != 1 || !s.HasPloam || s.PloamState != 5 {
+		t.Fatalf("unexpected link/ploam: link=%v/%v ploam=%d/%v", s.LinkUp, s.HasLink, s.PloamState, s.HasPloam)
+	}
+	if !s.HasRx || s.RxPower != -21.94 || !s.HasTx || s.TxPower != 2.32 || !s.HasTemp || s.Temperature != 47 || !s.HasVolt || s.Voltage != 3 || !s.HasBias || s.Bias != 9 {
+		t.Fatalf("unexpected optical fields: %+v", s)
+	}
+	if !s.HasTxPackets || s.TxPackets != 188383448 || !s.HasRxPackets || s.RxPackets != 242427417 || !s.HasTxBytes || s.TxBytes != 74833243451 || !s.HasRxBytes || s.RxBytes != 205662936481 {
+		t.Fatalf("unexpected MAC counters: %+v", s)
+	}
+	if !s.HasFecUS || s.FecUS != 0 || !s.HasFecDS || s.FecDS != 0 {
+		t.Fatalf("unexpected FEC flags: %+v", s)
+	}
+	if s.Vendor != "Youhua" || s.Model != "PT9500-H10" || s.AccessMode != "gpon" || s.HWVer != "V41.08.1" || s.SWVer != "V6.01.95041U01" || s.SN != "01TESTDUMMY00000001" {
+		t.Fatalf("unexpected info: %+v", s)
+	}
+
+	// Verify mV voltage scaling and Enable FEC
+	mvHTML := `<script>
+var obj1Items = 'Up/45/3310/10/1.5/-20.0/|status/transceiverTemperature/supplyVoltage/biasCurrent/TxPower/RxPower/|';
+var fecUpMode = 'Enable';
+var fecDownMode = 'Enable';
+</script>`
+	s2 := parseE8COutput(mvHTML, "")
+	if !s2.HasVolt || s2.Voltage != 3.31 || s2.FecUS != 1 || s2.FecDS != 1 {
+		t.Fatalf("expected Voltage=3.31 and FEC=1/1, got %+v", s2)
+	}
+	if got := e8cEncodeURL("a b#c"); got != "a%20b%23c" {
+		t.Fatalf("e8cEncodeURL got %q, want %q", got, "a%20b%23c")
+	}
+}
+
+func TestValidateConfigNewDrivers(t *testing.T) {
+	validCfg := &Config{
+		ScrapeIntervalSec: 60,
+		Targets: []Target{
+			{Name: "ma", Driver: "lantiq_ssh", Address: "127.0.0.1:2210", PassEnv: "MA_PASS", KnownHostsPath: "/etc/ssh/known_hosts", Commands: []string{"onu ploamsg"}, TimeoutSec: 15},
+			{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:8010", PassEnv: "PT_PASS", LoginType: "adm", TimeoutSec: 15},
+		},
+	}
+	if err := validateConfig(validCfg); err != nil {
+		t.Fatalf("expected valid config, got: %v", err)
+	}
+
+	badConfigs := []*Config{
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "ma", Driver: "lantiq_ssh", Address: "127.0.0.1:22", PassEnv: "P", Commands: []string{"onu ploamsg"}}}},
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "ma", Driver: "lantiq_ssh", Address: "127.0.0.1:22", KnownHostsPath: "/kh", Commands: []string{"onu ploamsg"}}}},
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80"}}},
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80", PassEnv: "P", LoginType: "root"}}},
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80", PassEnv: "P", GponInfoPath: "no-leading-slash.html"}}},
+	}
+	for i, c := range badConfigs {
+		if err := validateConfig(c); err == nil {
+			t.Fatalf("badConfigs[%d]: expected validation error", i)
+		}
+	}
+}
+
+func startMockPasswordSSH(t *testing.T, expectedPass string, outputs []cmdOutput) (addr, khPath string, sawPathExport chan bool) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen host key: %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatalf("host signer: %v", err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			if string(pw) != expectedPass {
+				return nil, errors.New("bad password")
+			}
+			return nil, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh: %v", err)
+	}
+	khPath = filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(khPath, []byte(knownhosts.Line([]string{ln.Addr().String()}, hostSigner.PublicKey())+"\n"), 0o600); err != nil {
+		t.Fatalf("write known_hosts: %v", err)
+	}
+
+	sawPathExport = make(chan bool, 1)
+	reNonce := regexp.MustCompile(`__PON_EXPORTER_([0-9a-f]+)_START_0__`)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+		if err != nil {
+			return
+		}
+		defer sc.Close()
+		go ssh.DiscardRequests(reqs)
+		for newCh := range chans {
+			if newCh.ChannelType() != "session" {
+				_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+				continue
+			}
+			ch, requests, err := newCh.Accept()
+			if err != nil {
+				return
+			}
+			defer ch.Close()
+			for req := range requests {
+				if req.Type == "exec" {
+					_ = req.Reply(true, nil)
+					payload := string(req.Payload)
+					sawPathExport <- strings.Contains(payload, `export PATH="/opt/lantiq/bin:$PATH"`)
+					m := reNonce.FindStringSubmatch(payload)
+					nonce := ""
+					if len(m) == 2 {
+						nonce = m[1]
+					}
+					for i, co := range outputs {
+						_, _ = fmt.Fprintf(ch, "\n__PON_EXPORTER_%s_START_%d__\n%s\n__PON_EXPORTER_%s_RC_%d=0__\n", nonce, i, co.Output, nonce, i)
+					}
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					return
+				}
+				if req.WantReply {
+					_ = req.Reply(false, nil)
+				}
+			}
+		}
+	}()
+	return ln.Addr().String(), khPath, sawPathExport
+}
+
+func TestLantiqAndE8CEndToEnd(t *testing.T) {
+	sshAddr, khPath, sawPath := startMockPasswordSSH(t, "ma-secret", lantiqRealOutputs)
+	t.Setenv("MA_TEST_PASS", "ma-secret")
+	t.Setenv("E8C_TEST_PASS", "pt-secret")
+
+	var loggedOut atomic.Bool
+	wantPSD := base64.StdEncoding.EncodeToString([]byte(e8cEncodeURL("pt-secret")))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cu.html":
+			if r.Header.Get("Cookie") != "logintype=adm" && !strings.Contains(r.Header.Get("Cookie"), "logintype=adm") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.URL.Query().Get("psd") != wantPSD {
+				_, _ = io.WriteString(w, `<input id="password_id">`)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "ok123", Path: "/"})
+			_, _ = io.WriteString(w, `<html><script>top.location='mainctrl.html'</script></html>`)
+		case "/ctgponinterfaceinfo.html":
+			if c, err := r.Cookie("session"); err != nil || c.Value != "ok123" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, e8cRealGponHTML)
+		case "/ctinfo.html":
+			_, _ = io.WriteString(w, e8cRealInfoHTML)
+		case "/logout.html":
+			loggedOut.Store(true)
+			_, _ = io.WriteString(w, "bye")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cmds := make([]string, 0, len(lantiqRealOutputs))
+	for _, co := range lantiqRealOutputs {
+		cmds = append(cmds, co.Cmd)
+	}
+	exp := &exporter{
+		states: []*targetState{
+			{target: Target{Name: "MA5671A", Driver: "lantiq_ssh", Address: sshAddr, SSHUser: "root", PassEnv: "MA_TEST_PASS", KnownHostsPath: khPath, Commands: cmds, TimeoutSec: 5}},
+			{target: Target{Name: "PT9500-H10", Driver: "e8c_http", BaseURL: srv.URL, PassEnv: "E8C_TEST_PASS", TimeoutSec: 5}},
+		},
+	}
+	defer exp.close()
+
+	exp.pollAll(context.Background())
+
+	select {
+	case ok := <-sawPath:
+		if !ok {
+			t.Fatalf("expected lantiq_ssh to export /opt/lantiq/bin in PATH")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SSH exec")
+	}
+	if !loggedOut.Load() {
+		t.Fatalf("expected e8c_http to call /logout.html after scrape")
+	}
+
+	rec := httptest.NewRecorder()
+	exp.serveMetrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	assertProm004Valid(t, body)
+	for _, want := range []string{
+		`pon_optic_rx_power_dbm{device="MA5671A",driver="lantiq_ssh"} -19.71`,
+		`pon_optic_tx_power_dbm{device="MA5671A",driver="lantiq_ssh"} 1.79`,
+		`pon_optic_bias_ma{device="MA5671A",driver="lantiq_ssh"} 5.64`,
+		`pon_optic_scrape_success{device="MA5671A",driver="lantiq_ssh"} 1`,
+		`pon_optic_rx_power_dbm{device="PT9500-H10",driver="e8c_http"} -21.94`,
+		`pon_optic_tx_power_dbm{device="PT9500-H10",driver="e8c_http"} 2.32`,
+		`pon_optic_scrape_success{device="PT9500-H10",driver="e8c_http"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric %q in:\n%s", want, body)
+		}
+	}
 }

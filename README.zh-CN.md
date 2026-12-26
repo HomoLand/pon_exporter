@@ -15,6 +15,8 @@
 | 驱动 | 适用设备 | 协议 |
 | :--- | :--- | :--- |
 | `pon_8311` | 8311 社区固件光棒（`PRX126-SFP-PON`、`WAS-110`，v2.8.3+） | HTTPS JSON + Ed25519 SSH（校验 `known_hosts`） |
+| `lantiq_ssh` | Lantiq Falcon OpenWrt 光棒（如华为 `MA5671A`、`OpenWrt SFP 7.5.3`） | SSH 公钥或密码（校验 `known_hosts`，自动注入 `/opt/lantiq/bin`） |
+| `e8c_http` | 联通 E8-C `micro_httpd` 光猫（如友华 `PT9500-H10`） | HTTP Cookie 会话（采集后自动调用 `/logout.html`） |
 | `huawei_telnet` | 华为 WAP CLI 光猫（如 `OptiXstar B850-5E4P`） | 串行 Telnet（`WAP>`） |
 | `zte_telnet` | 中兴 BusyBox 光猫（如 `ZXHN F7005MV3`） | 串行 Telnet（`/ #`） |
 
@@ -53,6 +55,8 @@ kubectl apply -f deploy/k8s.yaml
 
 - 顶层字段：`listen_addr`（默认 `:9810`）、`scrape_interval_sec`（默认 `60`）。
 - `pon_8311`：`metrics_url`、`tls_insecure_skip_verify`（默认 `false`）、`ca_cert_path`、`ssh_user`、`ssh_key_path`、`known_hosts_path`（配置 `commands` 时必填）。
+- `lantiq_ssh`：`address`、`ssh_user`（默认 `root`）、`known_hosts_path`（必填）、`ssh_key_path` 和/或 `pass_env`、`commands`。
+- `e8c_http`：`base_url`、`pass_env`，可选 `login_path`（`/cu.html`）、`login_type`（`adm`/`usr`）、`gpon_info_path`（`/ctgponinterfaceinfo.html`）、`device_info_path`（`/ctinfo.html`）、`logout_path`（`/logout.html`）。
 - `huawei_telnet` / `zte_telnet`：`user_env`、`pass_env`，可选 `prompt_regex`。
 - 目标选项：`enabled: false` 可跳过目标；`timeout_sec` 必须小于 `scrape_interval_sec`。
 - 配置在启动时加载，修改 `targets.json` 后重启容器或 Pod 即可生效。

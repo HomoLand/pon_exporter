@@ -15,6 +15,8 @@ Lightweight Prometheus exporter for PON ONT/ONU devices without SNMP, compiling 
 | Driver | Devices | Transport |
 | :--- | :--- | :--- |
 | `pon_8311` | 8311 SFP+ firmware (`PRX126-SFP-PON`, `WAS-110`, v2.8.3+) | HTTPS JSON + Ed25519 SSH (`known_hosts` pinned) |
+| `lantiq_ssh` | Lantiq Falcon OpenWrt SFP sticks (e.g. Huawei `MA5671A`, SFP 7.5.3) | SSH key or password (`known_hosts` pinned, `/opt/lantiq/bin`) |
+| `e8c_http` | China Unicom E8-C `micro_httpd` ONTs (e.g. Youhua `PT9500-H10`) | HTTP cookie session with auto-logout |
 | `huawei_telnet` | Huawei WAP CLI ONTs (e.g. `OptiXstar B850-5E4P`) | Serialized Telnet (`WAP>`) |
 | `zte_telnet` | ZTE BusyBox ONTs (e.g. `ZXHN F7005MV3`) | Serialized Telnet (`/ #`) |
 
@@ -53,6 +55,8 @@ See [targets.example.json](targets.example.json) for a full working template:
 
 - Top-level: `listen_addr` (default `:9810`), `scrape_interval_sec` (default `60`).
 - `pon_8311`: `metrics_url` (optional HTTPS JSON), `tls_insecure_skip_verify` (default `false`), `ca_cert_path`, `ssh_user`, `ssh_key_path`, `known_hosts_path` (required when `commands` is set).
+- `lantiq_ssh`: `address`, `ssh_user` (default `root`), `known_hosts_path` (required), `ssh_key_path` and/or `pass_env`, `commands` (runs with `PATH=/opt/lantiq/bin:$PATH`).
+- `e8c_http`: `base_url`, `pass_env`, optional `login_path` (`/cu.html`), `login_type` (`adm`/`usr`), `gpon_info_path` (`/ctgponinterfaceinfo.html`), `device_info_path` (`/ctinfo.html`), `logout_path` (`/logout.html`).
 - `huawei_telnet` / `zte_telnet`: `user_env`, `pass_env`, optional `prompt_regex`.
 - Per-target: `enabled: false` skips a target; `timeout_sec` must be `< scrape_interval_sec`.
 - Reload: `targets.json` is loaded at startup; restart the container/pod after changes.

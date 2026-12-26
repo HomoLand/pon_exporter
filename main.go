@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/signal"
@@ -66,6 +68,12 @@ type Target struct {
 	SSHUser        string   `json:"ssh_user,omitempty"`
 	SSHKeyPath     string   `json:"ssh_key_path,omitempty"`
 	KnownHostsPath string   `json:"known_hosts_path,omitempty"`
+	BaseURL        string   `json:"base_url,omitempty"`
+	LoginPath      string   `json:"login_path,omitempty"`
+	LoginType      string   `json:"login_type,omitempty"`
+	GponInfoPath   string   `json:"gpon_info_path,omitempty"`
+	DeviceInfoPath string   `json:"device_info_path,omitempty"`
+	LogoutPath     string   `json:"logout_path,omitempty"`
 	Commands       []string `json:"commands"`
 	PromptRegex    string   `json:"prompt_regex"`
 	TimeoutSec     int      `json:"timeout_sec"`
@@ -286,6 +294,21 @@ var (
 	reMemBuffers      = regexp.MustCompile(`(?mi)^\s*Buffers:\s*([0-9]+)`)
 	reMemCached       = regexp.MustCompile(`(?mi)^\s*Cached:\s*([0-9]+)`)
 	reMemSReclaimable = regexp.MustCompile(`(?mi)^\s*SReclaimable:\s*([0-9]+)`)
+
+	// Lantiq Falcon (MA5671A OpenWrt SFP 7.5.3) OMCI & OpenWrt regexes
+	reLantiqClassID   = regexp.MustCompile(`(?mi)^\s*Class\s+ID\s*=\s*([0-9]+)`)
+	reLantiqOMCIAttr  = regexp.MustCompile(`(?ms)^\s*(\d+)\s+([^\n]+?)\s+\d+b\s+(?:STR|UINT|SINT|ENUM)\s+[^\n]*\n\s*(0x[0-9a-fA-F]+(?:\s+0x[0-9a-fA-F]+)*)(?:\s+\((-?[0-9]+)\))?`)
+	reOpenWrtDesc     = regexp.MustCompile(`(?mi)^\s*DISTRIB_DESCRIPTION\s*=\s*"?([^"\r\n]+)"?\s*$`)
+	reLantiqTemp      = regexp.MustCompile(`(?i)\btemperature\s*=\s*(-?[0-9]+(?:\.[0-9]+)?)`)
+	reLantiqVoltFine  = regexp.MustCompile(`(?i)\bvoltage_fine_val\s*=\s*([0-9]+)`)
+	reLantiqBias      = regexp.MustCompile(`(?i)\bbias_current\s*=\s*([0-9]+)`)
+	reLantiqLinkStat  = regexp.MustCompile(`(?i)\blink_status\s*=\s*([0-9]+)`)
+	reLantiqGoiReady  = regexp.MustCompile(`(?i)\bgoi_ready\s*=\s*([0-9]+)`)
+	reLantiqLOS       = regexp.MustCompile(`(?i)\bloss_of_signal\s*=\s*([0-9]+)`)
+	reLantiqCurrState = regexp.MustCompile(`(?i)\bcurr_state\s*=\s*([0-9]+)`)
+
+	// E8-C / Youhua PT9500-H10 micro_httpd JS variable regexes
+	reE8CPassword = regexp.MustCompile(`(?i)(?:id\s*=\s*["']?password_id["']?|function\s+login_button\s*\()`)
 )
 
 func isFinite(v float64) bool {
@@ -512,8 +535,52 @@ func validateConfig(cfg *Config) error {
 				return fmt.Errorf("target %q: invalid prompt_regex: %w", t.Name, err)
 			}
 			t.compiledPrompt = re
+		case "lantiq_ssh":
+			if t.Address == "" {
+				return fmt.Errorf("target %q: lantiq_ssh requires address", t.Name)
+			}
+			if len(t.Commands) == 0 {
+				return fmt.Errorf("target %q: lantiq_ssh requires at least one command", t.Name)
+			}
+			if t.KnownHostsPath == "" {
+				return fmt.Errorf("target %q: lantiq_ssh requires known_hosts_path", t.Name)
+			}
+			if t.SSHKeyPath == "" && t.PassEnv == "" {
+				return fmt.Errorf("target %q: lantiq_ssh requires ssh_key_path and/or pass_env", t.Name)
+			}
+			for _, c := range t.Commands {
+				if hasCtlChars(c, true) {
+					return fmt.Errorf("target %q: SSH command contains NUL byte", t.Name)
+				}
+			}
+		case "e8c_http":
+			if t.BaseURL == "" {
+				return fmt.Errorf("target %q: e8c_http requires base_url", t.Name)
+			}
+			if err := validateHTTPURL(t.BaseURL); err != nil {
+				return fmt.Errorf("target %q: invalid base_url: %w", t.Name, err)
+			}
+			if t.PassEnv == "" {
+				return fmt.Errorf("target %q: e8c_http requires pass_env", t.Name)
+			}
+			if t.LoginType != "" && t.LoginType != "adm" && t.LoginType != "usr" {
+				return fmt.Errorf("target %q: e8c_http login_type must be adm or usr, got %q", t.Name, t.LoginType)
+			}
+			for _, p := range []struct {
+				name string
+				val  string
+			}{
+				{"login_path", t.LoginPath},
+				{"gpon_info_path", t.GponInfoPath},
+				{"device_info_path", t.DeviceInfoPath},
+				{"logout_path", t.LogoutPath},
+			} {
+				if p.val != "" && !strings.HasPrefix(p.val, "/") {
+					return fmt.Errorf("target %q: %s must start with '/'", t.Name, p.name)
+				}
+			}
 		default:
-			return fmt.Errorf("target %q: unsupported driver %q (expected pon_8311, huawei_telnet, or zte_telnet)", t.Name, t.Driver)
+			return fmt.Errorf("target %q: unsupported driver %q (expected pon_8311, huawei_telnet, zte_telnet, lantiq_ssh, or e8c_http)", t.Name, t.Driver)
 		}
 	}
 	return nil
@@ -1304,6 +1371,10 @@ func parseSSHBatchOutput(norm, nonce string, commands []string) ([]cmdOutput, []
 }
 
 func runSSHBatch(ctx context.Context, addr, user, keyPath, knownHostsPath string, commands []string) ([]cmdOutput, error) {
+	return runSSHBatchWithAuth(ctx, addr, user, keyPath, "", knownHostsPath, "", commands)
+}
+
+func runSSHBatchWithAuth(ctx context.Context, addr, user, keyPath, pass, knownHostsPath, pathPrefix string, commands []string) ([]cmdOutput, error) {
 	if knownHostsPath == "" {
 		return nil, errors.New("known_hosts_path is required (fail-closed SSH host verification)")
 	}
@@ -1320,13 +1391,23 @@ func runSSHBatch(ctx context.Context, addr, user, keyPath, knownHostsPath string
 	if err != nil {
 		return nil, fmt.Errorf("load known_hosts: %w", err)
 	}
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("read ssh key: %w", err)
+	var authMethods []ssh.AuthMethod
+	if keyPath != "" {
+		keyPEM, err := os.ReadFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read ssh key: %w", err)
+		}
+		signer, err := ssh.ParsePrivateKey(keyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("parse ssh key: %w", err)
+		}
+		authMethods = append(authMethods, ssh.PublicKeys(signer))
 	}
-	signer, err := ssh.ParsePrivateKey(keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("parse ssh key: %w", err)
+	if pass != "" {
+		authMethods = append(authMethods, ssh.Password(pass))
+	}
+	if len(authMethods) == 0 {
+		return nil, errors.New("ssh requires keyPath or password")
 	}
 
 	var d net.Dialer
@@ -1340,7 +1421,7 @@ func runSSHBatch(ctx context.Context, addr, user, keyPath, knownHostsPath string
 
 	cfg := &ssh.ClientConfig{
 		User:            user,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		Auth:            authMethods,
 		HostKeyCallback: hostKeyCB,
 	}
 	c, chans, reqs, err := ssh.NewClientConn(rawConn, addr, cfg)
@@ -1372,6 +1453,9 @@ func runSSHBatch(ctx context.Context, addr, user, keyPath, knownHostsPath string
 	defer sess.Close()
 
 	var script strings.Builder
+	if pathPrefix != "" {
+		fmt.Fprintf(&script, "export PATH=\"%s:$PATH\"\n", pathPrefix)
+	}
 	for i, cmd := range commands {
 		fmt.Fprintf(&script, "printf '\\n__PON_EXPORTER_%s_START_%d__\\n'\n%s\nprintf '\\n__PON_EXPORTER_%s_RC_%d=%%d__\\n' $?\n", nonce, i, cmd, nonce, i)
 	}
@@ -1504,15 +1588,691 @@ func (e *exporter) close() {
 }
 
 func (e *exporter) scrapeTarget(ctx context.Context, t Target) (opticSample, sourceStatus, error) {
-	if t.Driver == "pon_8311" {
+	switch t.Driver {
+	case "pon_8311":
 		client, err := e.httpClientForTarget(t)
 		if err != nil {
 			return opticSample{}, sourceStatus{hasHTTPS: t.MetricsURL != "", hasSSH: t.Address != "" && len(t.Commands) > 0}, err
 		}
 		return scrape8311Target(ctx, client, t)
+	case "lantiq_ssh":
+		sample, err := scrapeLantiqSSHTarget(ctx, t)
+		return sample, sourceStatus{}, err
+	case "e8c_http":
+		client, err := e.httpClientForTarget(t)
+		if err != nil {
+			return opticSample{}, sourceStatus{}, err
+		}
+		sample, err := scrapeE8CHTTPTarget(ctx, client, t)
+		return sample, sourceStatus{}, err
+	default:
+		sample, err := scrapeTelnetTarget(ctx, t)
+		return sample, sourceStatus{}, err
 	}
-	sample, err := scrapeTelnetTarget(ctx, t)
-	return sample, sourceStatus{}, err
+}
+
+// =============================================================================
+// Lantiq Falcon OpenWrt SFP driver (lantiq_ssh — e.g. Huawei MA5671A)
+// =============================================================================
+
+func parseOMCIHexBytes(hexStr string) []byte {
+	fields := strings.Fields(hexStr)
+	out := make([]byte, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimPrefix(strings.TrimPrefix(f, "0x"), "0X")
+		b, err := strconv.ParseUint(f, 16, 8)
+		if err != nil {
+			return nil
+		}
+		out = append(out, byte(b))
+	}
+	return out
+}
+
+func cleanOMCIString(hexStr string) string {
+	raw := parseOMCIHexBytes(hexStr)
+	raw = bytes.TrimRight(raw, "\x00 ")
+	var b strings.Builder
+	for _, c := range raw {
+		if c >= 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatGPONSNFromHex(hexStr string) string {
+	raw := parseOMCIHexBytes(hexStr)
+	if len(raw) != 8 {
+		return ""
+	}
+	prefix := make([]byte, 4)
+	for i := 0; i < 4; i++ {
+		if raw[i] < 0x20 || raw[i] >= 0x7f {
+			return strings.ToUpper(hex.EncodeToString(raw))
+		}
+		prefix[i] = raw[i]
+	}
+	return string(prefix) + strings.ToUpper(hex.EncodeToString(raw[4:]))
+}
+
+func lantiqLinkSpeedMbps(status uint64) float64 {
+	switch status {
+	case 0:
+		return 0
+	case 1:
+		return 10
+	case 2:
+		return 100
+	case 4:
+		return 1000
+	case 5:
+		return 2500
+	default:
+		return -1
+	}
+}
+
+func parseLantiqOutput(outputs []cmdOutput) opticSample {
+	var s opticSample
+	var hasLanCounters bool
+	var gemRxPkts, gemTxPkts, gemRxBytes, gemTxBytes uint64
+	var hasGemRxPkts, hasGemTxPkts, hasGemRxBytes, hasGemTxBytes bool
+	var omciSysUptimeSec float64
+	var hasOMCISysUptime bool
+	var goiReady, goiLOS uint64
+	var hasGoiReady, hasGoiLOS bool
+	var openwrtVer, omciHWVer string
+
+	for _, co := range outputs {
+		cmd := strings.ToLower(strings.TrimSpace(co.Cmd))
+		raw := co.Output
+		switch {
+		case strings.Contains(cmd, "omci_pipe.sh"):
+			classID := 0
+			if v, ok := matchUint(reLantiqClassID, raw); ok {
+				classID = int(v)
+			}
+			matches := reLantiqOMCIAttr.FindAllStringSubmatch(raw, -1)
+			for _, m := range matches {
+				attrID, err := strconv.Atoi(m[1])
+				if err != nil {
+					continue
+				}
+				hexStr := m[3]
+				decStr := m[4]
+				switch classID {
+				case 256: // ONU-G
+					switch attrID {
+					case 0:
+						if v := cleanOMCIString(hexStr); v != "" {
+							s.Vendor = v
+						}
+					case 1:
+						if v := cleanOMCIString(hexStr); v != "" {
+							omciHWVer = v
+						}
+					case 2:
+						if v := formatGPONSNFromHex(hexStr); v != "" {
+							s.SN = v
+						}
+					}
+				case 257: // ONU2-G
+					switch attrID {
+					case 0:
+						if v := cleanOMCIString(hexStr); v != "" {
+							s.Model = v
+						}
+					case 9:
+						if decStr != "" {
+							if ticks, err := strconv.ParseUint(decStr, 10, 64); err == nil {
+								omciSysUptimeSec = round2(float64(ticks) / 100.0)
+								hasOMCISysUptime = true
+							}
+						}
+					}
+				case 263: // ANI-G
+					switch attrID {
+					case 9: // Optical signal level: sint16 * 0.002 dBm
+						if decStr != "" {
+							if iv, err := strconv.ParseInt(decStr, 10, 64); err == nil && iv >= -32768 && iv <= 32767 {
+								s.RxPower, s.HasRx = round2(float64(iv)*0.002), true
+							}
+						}
+					case 12: // ONT response time
+						if decStr != "" {
+							if uv, err := strconv.ParseUint(decStr, 10, 64); err == nil {
+								s.OnuRespTime, s.HasOnuRespTime = uv, true
+							}
+						}
+					case 13: // Transmit optical level: sint16 * 0.002 dBm
+						if decStr != "" {
+							if iv, err := strconv.ParseInt(decStr, 10, 64); err == nil && iv >= -32768 && iv <= 32767 {
+								s.TxPower, s.HasTx = round2(float64(iv)*0.002), true
+							}
+						}
+					}
+				}
+			}
+		case strings.Contains(cmd, "mmltg") || strings.Contains(cmd, "mm_laser_temperature_get"):
+			if v, ok := matchFloat(reLantiqTemp, raw); ok && v > 150 && v < 450 {
+				s.Temperature, s.HasTemp = round2(v-273.15), true
+			}
+		case strings.Contains(cmd, "mmdtg") || strings.Contains(cmd, "mm_die_temperature_get"):
+			if v, ok := matchFloat(reLantiqTemp, raw); ok && v > 150 && v < 450 {
+				s.CPU1TempC, s.HasCPU1Temp = round2(v-273.15), true
+			}
+		case strings.Contains(cmd, "mmdevg") || strings.Contains(cmd, "mm_ddmi_electrical_voltage_get"):
+			if v, ok := matchUint(reLantiqVoltFine, raw); ok && v > 0 {
+				s.Voltage, s.HasVolt = round3(float64(v)/16384.0), true
+			}
+		case strings.Contains(cmd, "calabcg") || strings.Contains(cmd, "cal_actual_bias_current_get"):
+			if v, ok := matchUint(reLantiqBias, raw); ok {
+				// Lantiq calabcg uses Q8 fixed-point mA (verified against EdgeRouter mtxrOpticalTxBiasCurrent).
+				s.Bias, s.HasBias = round2(float64(v)/256.0), true
+			}
+		case strings.Contains(cmd, "goi_status_get") || strings.Contains(cmd, "goisg"):
+			if v, ok := matchUint(reLantiqGoiReady, raw); ok {
+				goiReady, hasGoiReady = v, true
+			}
+			if v, ok := matchUint(reLantiqLOS, raw); ok {
+				goiLOS, hasGoiLOS = v, true
+			}
+		case strings.Contains(cmd, "ploamsg") || strings.Contains(cmd, "ploam_state_get"):
+			if v, ok := matchUint(reLantiqCurrState, raw); ok && v >= 1 && v <= 7 {
+				s.PloamState, s.HasPloam = int(v), true
+			}
+		case strings.Contains(cmd, "gtc_status_get") || strings.Contains(cmd, "gtcsg"):
+			if v, ok := parseKVUint(raw, "onu_id"); ok && v <= math.MaxInt32 {
+				s.OnuID, s.HasOnuID = int(v), true
+			}
+			if v, ok := parseKVUint(raw, "ds_fec_enable"); ok && (v == 0 || v == 1) {
+				s.FecDS, s.HasFecDS = int(v), true
+			}
+			if v, ok := parseKVUint(raw, "us_fec_enable"); ok && (v == 0 || v == 1) {
+				s.FecUS, s.HasFecUS = int(v), true
+			}
+			if v, ok := parseKVUint(raw, "gtc_ds_delay"); ok {
+				s.EqDelay, s.HasEqDelay = v, true
+			}
+			if v, ok := parseKVUint(raw, "onu_response_time"); ok && !s.HasOnuRespTime {
+				s.OnuRespTime, s.HasOnuRespTime = v, true
+			}
+		case strings.Contains(cmd, "lan_port_status_get") || strings.Contains(cmd, "lanpsg"):
+			if v, ok := matchUint(reLantiqLinkStat, raw); ok {
+				if mbps := lantiqLinkSpeedMbps(v); mbps >= 0 {
+					s.EthLinkSpeedMbps, s.HasEthSpeed = mbps, true
+				}
+			}
+		case strings.Contains(cmd, "gtctcg") || strings.Contains(cmd, "gtc_total_counter_get") || strings.Contains(cmd, "gtc_counter_get"):
+			if v, ok := parseKVUint(raw, "bip"); ok {
+				s.BipErrors, s.HasBipErrors = v, true
+			}
+			if v, ok := parseKVUint(raw, "hec_error_corr"); ok {
+				s.HecCorrected, s.HasHecCorr = v, true
+			}
+			if v, ok := parseKVUint(raw, "hec_error_uncorr"); ok {
+				s.HecErrors, s.HasHecErrors = v, true
+			}
+			if v, ok := parseKVUint(raw, "fec_error_corr"); ok {
+				s.FecCorrectedBytes, s.HasFecCorrBytes = v, true
+			}
+			if v, ok := parseKVUint(raw, "fec_words_corr"); ok {
+				s.FecCorrectedCW, s.HasFecCorrCW = v, true
+			}
+			if v, ok := parseKVUint(raw, "fec_words_uncorr"); ok {
+				s.FecUncorrectableCW, s.HasFecUncorrCW = v, true
+			}
+			if v, ok := parseKVUint(raw, "fec_words_total"); ok {
+				s.FecTotalCW, s.HasFecTotalCW = v, true
+			}
+			if v, ok := parseKVUint(raw, "fec_seconds"); ok {
+				s.FecSeconds, s.HasFecSeconds = v, true
+			}
+			if v, ok := parseKVUint(raw, "rx_gem_frames_dropped"); ok {
+				s.DiscGemFrames, s.HasDiscGem = v, true
+			}
+			if v, ok := parseKVUint(raw, "omci_drop"); ok {
+				s.OmciOverflow, s.HasOmciOverflow = v, true
+			}
+			if v, ok := parseKVUint(raw, "drop"); ok {
+				s.DroppedPackets, s.HasDroppedPackets = v, true
+			}
+			if v, ok := parseKVUint(raw, "rx_gem_frames_total"); ok {
+				gemRxPkts, hasGemRxPkts = v, true
+			}
+			if v, ok := parseKVUint(raw, "tx_gem_frames_total"); ok {
+				gemTxPkts, hasGemTxPkts = v, true
+			}
+			if v, ok := parseKVUint(raw, "rx_gem_bytes_total"); ok && v > 0 {
+				gemRxBytes, hasGemRxBytes = v, true
+			}
+			if v, ok := parseKVUint(raw, "tx_gem_bytes_total"); ok && v > 0 {
+				gemTxBytes, hasGemTxBytes = v, true
+			}
+		case strings.Contains(cmd, "lantcg") || strings.Contains(cmd, "lan_total_counter_get") || strings.Contains(cmd, "lan_counter_get"):
+			if v, ok := parseKVUint(raw, "rx_frames"); ok {
+				s.RxPackets, s.HasRxPackets = v, true
+				hasLanCounters = true
+			}
+			if v, ok := parseKVUint(raw, "tx_frames"); ok {
+				s.TxPackets, s.HasTxPackets = v, true
+				hasLanCounters = true
+			}
+			if v, ok := parseKVUint(raw, "rx_bytes"); ok {
+				s.RxBytes, s.HasRxBytes = v, true
+				hasLanCounters = true
+			}
+			if v, ok := parseKVUint(raw, "tx_bytes"); ok {
+				s.TxBytes, s.HasTxBytes = v, true
+				hasLanCounters = true
+			}
+			if v, ok := parseKVUint(raw, "rx_fcs_err"); ok {
+				s.FcsErrors, s.HasFcsErrors = v, true
+			}
+		case strings.Contains(cmd, "openwrt_release"):
+			if v, ok := matchString(reOpenWrtDesc, raw); ok {
+				openwrtVer = v
+			}
+		case strings.Contains(cmd, "/proc/uptime"):
+			if v, ok := matchFloat(reProcUptime, raw); ok {
+				s.UptimeSec, s.HasUptime = v, true
+			}
+		case strings.Contains(cmd, "/proc/meminfo"):
+			if pct, ok := parseMeminfoPercent(raw); ok {
+				s.MemPercent, s.HasMem = pct, true
+			}
+		}
+	}
+
+	if !hasLanCounters {
+		if hasGemRxPkts {
+			s.RxPackets, s.HasRxPackets = gemRxPkts, true
+		}
+		if hasGemTxPkts {
+			s.TxPackets, s.HasTxPackets = gemTxPkts, true
+		}
+		if hasGemRxBytes {
+			s.RxBytes, s.HasRxBytes = gemRxBytes, true
+		}
+		if hasGemTxBytes {
+			s.TxBytes, s.HasTxBytes = gemTxBytes, true
+		}
+	}
+	if !s.HasUptime && hasOMCISysUptime {
+		s.UptimeSec, s.HasUptime = omciSysUptimeSec, true
+	}
+	if hasGoiReady && hasGoiLOS {
+		if goiReady == 1 && goiLOS == 0 {
+			s.LinkUp = 1
+		} else {
+			s.LinkUp = 0
+		}
+		s.HasLink = true
+	} else if s.HasPloam {
+		if s.PloamState == 5 {
+			s.LinkUp = 1
+		} else {
+			s.LinkUp = 0
+		}
+		s.HasLink = true
+	}
+	if omciHWVer != "" {
+		s.HWVer = omciHWVer
+	}
+	if openwrtVer != "" {
+		s.SWVer = openwrtVer
+	}
+	if s.Vendor != "" || s.Model != "" || s.SN != "" || s.HWVer != "" || s.SWVer != "" {
+		s.AccessMode = "gpon"
+		s.HasInfo = true
+	}
+	return s
+}
+
+func scrapeLantiqSSHTarget(ctx context.Context, t Target) (opticSample, error) {
+	sshUser := t.SSHUser
+	if sshUser == "" {
+		sshUser = "root"
+	}
+	pass := ""
+	if t.PassEnv != "" {
+		pass = os.Getenv(t.PassEnv)
+	}
+	if t.SSHKeyPath == "" && pass == "" {
+		return opticSample{}, fmt.Errorf("lantiq_ssh missing credentials (ssh_key_path empty and env %q empty)", t.PassEnv)
+	}
+	outputs, err := runSSHBatchWithAuth(ctx, t.Address, sshUser, t.SSHKeyPath, pass, t.KnownHostsPath, "/opt/lantiq/bin", t.Commands)
+	if err != nil {
+		return opticSample{}, err
+	}
+	sample := parseLantiqOutput(outputs)
+	if !sample.HasRx && !sample.HasTx && !sample.HasTemp && !sample.HasVolt && !sample.HasBias && !sample.HasPloam && !sample.HasLink {
+		return sample, errors.New("no lantiq optical or registration fields parsed")
+	}
+	return sample, nil
+}
+
+// =============================================================================
+// China Unicom E8-C micro_httpd driver (e8c_http — e.g. Youhua PT9500-H10)
+// =============================================================================
+
+func e8cEncodeURL(val string) string {
+	const unsafe = "\"<>%\\^[]`+$\\,'#&"
+	var b strings.Builder
+	b.Grow(len(val))
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c > 32 && c < 123 && strings.IndexByte(unsafe, c) < 0 {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+func parseE8CItemList(htmlBody, varName string) map[string]string {
+	re, err := regexp.Compile(fmt.Sprintf(`(?i)\bvar\s+%s\s*=\s*['"]([^'"]*)['"]`, regexp.QuoteMeta(varName)))
+	if err != nil {
+		return nil
+	}
+	m := re.FindStringSubmatch(htmlBody)
+	if len(m) != 2 {
+		return nil
+	}
+	raw := m[1]
+	parts := strings.SplitN(raw, "|", 3)
+	if len(parts) < 2 {
+		return nil
+	}
+	vals := strings.Split(parts[0], "/")
+	keys := strings.Split(parts[1], "/")
+	out := make(map[string]string, len(keys))
+	for i, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" || i >= len(vals) {
+			continue
+		}
+		out[k] = strings.TrimSpace(vals[i])
+	}
+	return out
+}
+
+func parseE8CJSVar(htmlBody, varName string) (string, bool) {
+	re, err := regexp.Compile(fmt.Sprintf(`(?i)\bvar\s+%s\s*=\s*['"]([^'"]*)['"]`, regexp.QuoteMeta(varName)))
+	if err != nil {
+		return "", false
+	}
+	m := re.FindStringSubmatch(htmlBody)
+	if len(m) != 2 {
+		return "", false
+	}
+	return strings.TrimSpace(m[1]), true
+}
+
+func parseE8COutput(gponHTML, infoHTML string) opticSample {
+	var s opticSample
+
+	if obj1 := parseE8CItemList(gponHTML, "obj1Items"); obj1 != nil {
+		if st, ok := obj1["status"]; ok && st != "" {
+			if strings.EqualFold(st, "up") {
+				s.LinkUp = 1
+			} else {
+				s.LinkUp = 0
+			}
+			s.HasLink = true
+		}
+		if vs, ok := obj1["transceiverTemperature"]; ok {
+			if v, err := strconv.ParseFloat(vs, 64); err == nil && isFinite(v) {
+				s.Temperature, s.HasTemp = v, true
+			}
+		}
+		vs := obj1["supplyVottage"]
+		if vs == "" {
+			vs = obj1["supplyVoltage"]
+		}
+		if vs != "" {
+			if v, err := strconv.ParseFloat(vs, 64); err == nil && isFinite(v) && v > 0 {
+				if v > 100 {
+					v = round3(v / 1000.0)
+				}
+				s.Voltage, s.HasVolt = v, true
+			}
+		}
+		if vs, ok := obj1["biasCurrent"]; ok {
+			if v, err := strconv.ParseFloat(vs, 64); err == nil && isFinite(v) && v >= 0 {
+				s.Bias, s.HasBias = v, true
+			}
+		}
+		if vs, ok := obj1["TxPower"]; ok {
+			if v, err := strconv.ParseFloat(vs, 64); err == nil && isFinite(v) {
+				s.TxPower, s.HasTx = v, true
+			}
+		}
+		if vs, ok := obj1["RxPower"]; ok {
+			if v, err := strconv.ParseFloat(vs, 64); err == nil && isFinite(v) {
+				s.RxPower, s.HasRx = v, true
+			}
+		}
+	}
+
+	if obj2 := parseE8CItemList(gponHTML, "obj2Items"); obj2 != nil {
+		if vs, ok := obj2["packetsSent"]; ok {
+			if v, err := strconv.ParseUint(vs, 10, 64); err == nil {
+				s.TxPackets, s.HasTxPackets = v, true
+			}
+		}
+		if vs, ok := obj2["packetsReceived"]; ok {
+			if v, err := strconv.ParseUint(vs, 10, 64); err == nil {
+				s.RxPackets, s.HasRxPackets = v, true
+			}
+		}
+		if vs, ok := obj2["bytesSent"]; ok {
+			if v, err := strconv.ParseUint(vs, 10, 64); err == nil {
+				s.TxBytes, s.HasTxBytes = v, true
+			}
+		}
+		rb := obj2["byteReceived"]
+		if rb == "" {
+			rb = obj2["bytesReceived"]
+		}
+		if rb != "" {
+			if v, err := strconv.ParseUint(rb, 10, 64); err == nil {
+				s.RxBytes, s.HasRxBytes = v, true
+			}
+		}
+		if vs, ok := obj2["dropPackets"]; ok {
+			if v, err := strconv.ParseUint(vs, 10, 64); err == nil {
+				s.DroppedPackets, s.HasDroppedPackets = v, true
+			}
+		}
+		if vs, ok := obj2["FECError"]; ok {
+			if v, err := strconv.ParseUint(vs, 10, 64); err == nil {
+				s.FecUncorrectableCW, s.HasFecUncorrCW = v, true
+			}
+		}
+	}
+
+	if v, ok := parseE8CJSVar(gponHTML, "fecUpMode"); ok {
+		if strings.EqualFold(v, "Enable") {
+			s.FecUS = 1
+		} else {
+			s.FecUS = 0
+		}
+		s.HasFecUS = true
+	}
+	if v, ok := parseE8CJSVar(gponHTML, "fecDownMode"); ok {
+		if strings.EqualFold(v, "Enable") {
+			s.FecDS = 1
+		} else {
+			s.FecDS = 0
+		}
+		s.HasFecDS = true
+	}
+	if v, ok := parseE8CJSVar(gponHTML, "ponStatus"); ok {
+		if code, ok := parsePloamCode(v); ok {
+			s.PloamState, s.HasPloam = code, true
+			if !s.HasLink {
+				if code == 5 {
+					s.LinkUp = 1
+				} else {
+					s.LinkUp = 0
+				}
+				s.HasLink = true
+			}
+		}
+	}
+
+	if infoHTML != "" {
+		if info := parseE8CItemList(infoHTML, "obj1Items"); info != nil {
+			if v := info["Manufacturer"]; v != "" {
+				s.Vendor = v
+			}
+			if v := info["ModelName"]; v != "" {
+				s.Model = v
+			}
+			if v := info["SerialNumber"]; v != "" {
+				s.SN = v
+			}
+			if v := info["HardwareVersion"]; v != "" {
+				s.HWVer = v
+			}
+			if v := info["SoftwareVersion"]; v != "" {
+				s.SWVer = v
+			}
+			if pc := strings.ToLower(info["ProductClass"]); pc != "" {
+				switch {
+				case strings.Contains(pc, "gpon"):
+					s.AccessMode = "gpon"
+				case strings.Contains(pc, "epon"):
+					s.AccessMode = "epon"
+				default:
+					s.AccessMode = pc
+				}
+			}
+		}
+	}
+	if s.Vendor != "" || s.Model != "" || s.SN != "" || s.HWVer != "" || s.SWVer != "" || s.AccessMode != "" {
+		s.HasInfo = true
+	}
+	return s
+}
+
+func e8cHTTPGet(ctx context.Context, client *http.Client, fullURL, cookieHdr string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if cookieHdr != "" {
+		req.Header.Set("Cookie", cookieHdr)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes+1))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	if len(data) > maxHTTPBodyBytes {
+		return resp.StatusCode, nil, fmt.Errorf("response body exceeds %d bytes", maxHTTPBodyBytes)
+	}
+	return resp.StatusCode, data, nil
+}
+
+func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target) (opticSample, error) {
+	pass := os.Getenv(t.PassEnv)
+	if pass == "" {
+		return opticSample{}, fmt.Errorf("missing e8c_http password in env %q", t.PassEnv)
+	}
+	baseParsed, err := url.Parse(strings.TrimRight(t.BaseURL, "/"))
+	if err != nil {
+		return opticSample{}, fmt.Errorf("parse base_url: %w", err)
+	}
+	loginPath := t.LoginPath
+	if loginPath == "" {
+		loginPath = "/cu.html"
+	}
+	loginType := t.LoginType
+	if loginType == "" {
+		loginType = "adm"
+	}
+	gponPath := t.GponInfoPath
+	if gponPath == "" {
+		gponPath = "/ctgponinterfaceinfo.html"
+	}
+	infoPath := t.DeviceInfoPath
+	if infoPath == "" {
+		infoPath = "/ctinfo.html"
+	}
+	logoutPath := t.LogoutPath
+	if logoutPath == "" {
+		logoutPath = "/logout.html"
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return opticSample{}, err
+	}
+	var tr http.RoundTripper = http.DefaultTransport
+	if baseClient != nil && baseClient.Transport != nil {
+		tr = baseClient.Transport
+	}
+	client := &http.Client{
+		Transport: tr,
+		Jar:       jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("stopped after 5 redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, baseParsed.Scheme) || !strings.EqualFold(req.URL.Host, baseParsed.Host) {
+				return fmt.Errorf("refusing redirect to %s", req.URL.String())
+			}
+			return nil
+		},
+	}
+
+	baseStr := baseParsed.String()
+	encoded := base64.StdEncoding.EncodeToString([]byte(e8cEncodeURL(pass)))
+	loginURL := baseStr + loginPath + "?psd=" + url.QueryEscape(encoded)
+
+	status, loginBody, err := e8cHTTPGet(ctx, client, loginURL, "logintype="+loginType)
+	if err != nil {
+		return opticSample{}, fmt.Errorf("e8c login request: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return opticSample{}, fmt.Errorf("e8c login HTTP %d", status)
+	}
+	if reE8CPassword.Match(loginBody) {
+		return opticSample{}, errors.New("e8c login rejected (returned login page)")
+	}
+
+	defer func() {
+		lctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, _ = e8cHTTPGet(lctx, client, baseStr+logoutPath, "")
+	}()
+
+	gStatus, gponBody, err := e8cHTTPGet(ctx, client, baseStr+gponPath, "")
+	if err != nil {
+		return opticSample{}, fmt.Errorf("e8c fetch %s: %w", gponPath, err)
+	}
+	if gStatus < 200 || gStatus >= 300 {
+		return opticSample{}, fmt.Errorf("e8c fetch %s HTTP %d", gponPath, gStatus)
+	}
+
+	infoStr := ""
+	if iStatus, infoBody, iErr := e8cHTTPGet(ctx, client, baseStr+infoPath, ""); iErr == nil && iStatus >= 200 && iStatus < 300 {
+		infoStr = string(infoBody)
+	}
+
+	sample := parseE8COutput(string(gponBody), infoStr)
+	if !sample.HasRx && !sample.HasTx && !sample.HasTemp && !sample.HasVolt && !sample.HasBias && !sample.HasPloam && !sample.HasLink {
+		return sample, errors.New("no e8c optical or registration fields parsed")
+	}
+	return sample, nil
 }
 
 func parseTargetOutput(driver string, outputs []cmdOutput) opticSample {
