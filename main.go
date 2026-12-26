@@ -69,6 +69,7 @@ type Target struct {
 	SSHKeyPath     string   `json:"ssh_key_path,omitempty"`
 	KnownHostsPath string   `json:"known_hosts_path,omitempty"`
 	BaseURL        string   `json:"base_url,omitempty"`
+	HostHeader     string   `json:"host_header,omitempty"`
 	LoginPath      string   `json:"login_path,omitempty"`
 	LoginType      string   `json:"login_type,omitempty"`
 	GponInfoPath   string   `json:"gpon_info_path,omitempty"`
@@ -562,6 +563,9 @@ func validateConfig(cfg *Config) error {
 			}
 			if t.PassEnv == "" {
 				return fmt.Errorf("target %q: e8c_http requires pass_env", t.Name)
+			}
+			if hasCtlChars(t.HostHeader, false) {
+				return fmt.Errorf("target %q: e8c_http host_header contains control characters", t.Name)
 			}
 			if t.LoginType != "" && t.LoginType != "adm" && t.LoginType != "usr" {
 				return fmt.Errorf("target %q: e8c_http login_type must be adm or usr, got %q", t.Name, t.LoginType)
@@ -1937,7 +1941,7 @@ func scrapeLantiqSSHTarget(ctx context.Context, t Target) (opticSample, error) {
 	}
 	pass := ""
 	if t.PassEnv != "" {
-		pass = os.Getenv(t.PassEnv)
+		pass = strings.TrimRight(os.Getenv(t.PassEnv), "\r\n")
 	}
 	if t.SSHKeyPath == "" && pass == "" {
 		return opticSample{}, fmt.Errorf("lantiq_ssh missing credentials (ssh_key_path empty and env %q empty)", t.PassEnv)
@@ -2159,10 +2163,13 @@ func parseE8COutput(gponHTML, infoHTML string) opticSample {
 	return s
 }
 
-func e8cHTTPGet(ctx context.Context, client *http.Client, fullURL, cookieHdr string) (int, []byte, error) {
+func e8cHTTPGet(ctx context.Context, client *http.Client, fullURL, hostHeader, cookieHdr string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return 0, nil, err
+	}
+	if hostHeader != "" {
+		req.Host = hostHeader
 	}
 	if cookieHdr != "" {
 		req.Header.Set("Cookie", cookieHdr)
@@ -2183,7 +2190,7 @@ func e8cHTTPGet(ctx context.Context, client *http.Client, fullURL, cookieHdr str
 }
 
 func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target) (opticSample, error) {
-	pass := os.Getenv(t.PassEnv)
+	pass := strings.TrimRight(os.Getenv(t.PassEnv), "\r\n")
 	if pass == "" {
 		return opticSample{}, fmt.Errorf("missing e8c_http password in env %q", t.PassEnv)
 	}
@@ -2230,6 +2237,9 @@ func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target)
 			if !strings.EqualFold(req.URL.Scheme, baseParsed.Scheme) || !strings.EqualFold(req.URL.Host, baseParsed.Host) {
 				return fmt.Errorf("refusing redirect to %s", req.URL.String())
 			}
+			if t.HostHeader != "" {
+				req.Host = t.HostHeader
+			}
 			return nil
 		},
 	}
@@ -2238,7 +2248,7 @@ func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target)
 	encoded := base64.StdEncoding.EncodeToString([]byte(e8cEncodeURL(pass)))
 	loginURL := baseStr + loginPath + "?psd=" + url.QueryEscape(encoded)
 
-	status, loginBody, err := e8cHTTPGet(ctx, client, loginURL, "logintype="+loginType)
+	status, loginBody, err := e8cHTTPGet(ctx, client, loginURL, t.HostHeader, "logintype="+loginType)
 	if err != nil {
 		return opticSample{}, fmt.Errorf("e8c login request: %w", err)
 	}
@@ -2252,10 +2262,10 @@ func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target)
 	defer func() {
 		lctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, _, _ = e8cHTTPGet(lctx, client, baseStr+logoutPath, "")
+		_, _, _ = e8cHTTPGet(lctx, client, baseStr+logoutPath, t.HostHeader, "")
 	}()
 
-	gStatus, gponBody, err := e8cHTTPGet(ctx, client, baseStr+gponPath, "")
+	gStatus, gponBody, err := e8cHTTPGet(ctx, client, baseStr+gponPath, t.HostHeader, "")
 	if err != nil {
 		return opticSample{}, fmt.Errorf("e8c fetch %s: %w", gponPath, err)
 	}
@@ -2264,7 +2274,7 @@ func scrapeE8CHTTPTarget(ctx context.Context, baseClient *http.Client, t Target)
 	}
 
 	infoStr := ""
-	if iStatus, infoBody, iErr := e8cHTTPGet(ctx, client, baseStr+infoPath, ""); iErr == nil && iStatus >= 200 && iStatus < 300 {
+	if iStatus, infoBody, iErr := e8cHTTPGet(ctx, client, baseStr+infoPath, t.HostHeader, ""); iErr == nil && iStatus >= 200 && iStatus < 300 {
 		infoStr = string(infoBody)
 	}
 

@@ -1372,6 +1372,7 @@ func TestValidateConfigNewDrivers(t *testing.T) {
 		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80"}}},
 		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80", PassEnv: "P", LoginType: "root"}}},
 		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80", PassEnv: "P", GponInfoPath: "no-leading-slash.html"}}},
+		{ScrapeIntervalSec: 60, Targets: []Target{{Name: "pt", Driver: "e8c_http", BaseURL: "http://127.0.0.1:80", PassEnv: "P", HostHeader: "192.168.1.1\r\nX-Injected: 1"}}},
 	}
 	for i, c := range badConfigs {
 		if err := validateConfig(c); err == nil {
@@ -1467,14 +1468,18 @@ func startMockPasswordSSH(t *testing.T, expectedPass string, outputs []cmdOutput
 
 func TestLantiqAndE8CEndToEnd(t *testing.T) {
 	sshAddr, khPath, sawPath := startMockPasswordSSH(t, "ma-secret", lantiqRealOutputs)
-	t.Setenv("MA_TEST_PASS", "ma-secret")
-	t.Setenv("E8C_TEST_PASS", "pt-secret")
+	t.Setenv("MA_TEST_PASS", "ma-secret\n")
+	t.Setenv("E8C_TEST_PASS", "pt-secret\r\n")
 
 	var loggedOut atomic.Bool
 	wantPSD := base64.StdEncoding.EncodeToString([]byte(e8cEncodeURL("pt-secret")))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/cu.html":
+			if r.Host != "192.168.1.1" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			if r.Header.Get("Cookie") != "logintype=adm" && !strings.Contains(r.Header.Get("Cookie"), "logintype=adm") {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -1486,14 +1491,26 @@ func TestLantiqAndE8CEndToEnd(t *testing.T) {
 			http.SetCookie(w, &http.Cookie{Name: "session", Value: "ok123", Path: "/"})
 			_, _ = io.WriteString(w, `<html><script>top.location='mainctrl.html'</script></html>`)
 		case "/ctgponinterfaceinfo.html":
+			if r.Host != "192.168.1.1" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			if c, err := r.Cookie("session"); err != nil || c.Value != "ok123" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			_, _ = io.WriteString(w, e8cRealGponHTML)
 		case "/ctinfo.html":
+			if r.Host != "192.168.1.1" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			_, _ = io.WriteString(w, e8cRealInfoHTML)
 		case "/logout.html":
+			if r.Host != "192.168.1.1" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			loggedOut.Store(true)
 			_, _ = io.WriteString(w, "bye")
 		default:
@@ -1509,7 +1526,7 @@ func TestLantiqAndE8CEndToEnd(t *testing.T) {
 	exp := &exporter{
 		states: []*targetState{
 			{target: Target{Name: "MA5671A", Driver: "lantiq_ssh", Address: sshAddr, SSHUser: "root", PassEnv: "MA_TEST_PASS", KnownHostsPath: khPath, Commands: cmds, TimeoutSec: 5}},
-			{target: Target{Name: "PT9500-H10", Driver: "e8c_http", BaseURL: srv.URL, PassEnv: "E8C_TEST_PASS", TimeoutSec: 5}},
+			{target: Target{Name: "PT9500-H10", Driver: "e8c_http", BaseURL: srv.URL, HostHeader: "192.168.1.1", PassEnv: "E8C_TEST_PASS", TimeoutSec: 5}},
 		},
 	}
 	defer exp.close()

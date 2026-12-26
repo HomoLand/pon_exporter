@@ -56,7 +56,7 @@ kubectl apply -f deploy/k8s.yaml
 - 顶层字段：`listen_addr`（默认 `:9810`）、`scrape_interval_sec`（默认 `60`）。
 - `pon_8311`：`metrics_url`、`tls_insecure_skip_verify`（默认 `false`）、`ca_cert_path`、`ssh_user`、`ssh_key_path`、`known_hosts_path`（配置 `commands` 时必填）。
 - `lantiq_ssh`：`address`、`ssh_user`（默认 `root`）、`known_hosts_path`（必填）、`ssh_key_path` 和/或 `pass_env`、`commands`。
-- `e8c_http`：`base_url`、`pass_env`，可选 `login_path`（`/cu.html`）、`login_type`（`adm`/`usr`）、`gpon_info_path`（`/ctgponinterfaceinfo.html`）、`device_info_path`（`/ctinfo.html`）、`logout_path`（`/logout.html`）。
+- `e8c_http`：`base_url`、`pass_env`，可选 `host_header`（经 NAT/端口转发访问时建议填光猫原 IP，避免 `micro_httpd` 校验 `Host` 返回 405）、`login_path`（`/cu.html`）、`login_type`（`adm`/`usr`）、`gpon_info_path`（`/ctgponinterfaceinfo.html`）、`device_info_path`（`/ctinfo.html`）、`logout_path`（`/logout.html`）。
 - `huawei_telnet` / `zte_telnet`：`user_env`、`pass_env`，可选 `prompt_regex`。
 - 目标选项：`enabled: false` 可跳过目标；`timeout_sec` 必须小于 `scrape_interval_sec`。
 - 配置在启动时加载，修改 `targets.json` 后重启容器或 Pod 即可生效。
